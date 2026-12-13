@@ -18,7 +18,8 @@ The workflow has two jobs.
 **`build`** runs on a GitHub-hosted machine with read-only access to this
 repository.
 
-1. It checks out the private Simiz source at the requested ref with a
+1. It checks the plugin, the version and the source ref (a branch, a tag or a
+   commit), then checks out the private Simiz source at that ref with a
    read-only deploy key, which is removed as soon as the checkout is done.
 2. It installs only what the plugin generator needs, from the public npm
    registry, at the versions fixed by the source lockfile, and runs no

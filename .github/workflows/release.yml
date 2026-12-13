@@ -36,7 +36,7 @@ on:
         required: true
         type: string
       ref:
-        description: Simiz source ref to build from (branch, tag or commit SHA)
+        description: Simiz source ref to build from (branch, tag or full commit SHA)
         required: true
         type: string
         default: main
@@ -72,22 +72,49 @@ jobs:
       sha256: ${{ steps.checksum.outputs.sha256 }}
       source_commit: ${{ steps.source.outputs.commit }}
     steps:
-      - name: Check the release name
+      - name: Check the release inputs
         id: meta
+        env:
+          REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
+          # ASCII only in the patterns below, whatever the machine's locale.
+          export LC_ALL=C
+          # An input is not trusted even for display: without its line breaks,
+          # none of it can pass for a workflow command in the log.
+          shown() { printf '%s' "$1" | tr -d '\r\n'; }
           if ! [[ "$PLUGIN" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
-            echo "::error::Invalid plugin id: ${PLUGIN}"
+            echo "::error::Invalid plugin id: $(shown "$PLUGIN")"
             exit 1
           fi
           # The version names a file, a tag and release notes: semver only.
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
-            echo "::error::Invalid version '${VERSION}': expected semver without v, for example 1.2.3 or 1.2.3-rc.1"
+            echo "::error::Invalid version '$(shown "$VERSION")': expected semver without v, for example 1.2.3 or 1.2.3-rc.1"
+            exit 1
+          fi
+          # The source ref is handed to actions/checkout while it holds the
+          # deploy key, so it is a name and nothing else: `main`, `develop`,
+          # another branch, a tag (v1.0.0) or a commit SHA (40 hex digits).
+          # All of those are 1 to 100 ASCII letters, digits, '.',
+          # '_', '/' or '-', starting with a letter or a digit. That alone
+          # refuses whitespace, a leading option, a refspec (`:`), a wildcard
+          # (`*`, `?`, `[`), a revision expression (`~`, `^`) and more. What it
+          # lets through and must not is refused here: a `refs/` path (the
+          # head of a pull request), `..`, `//`, and a name ending in `/` or
+          # `.lock`.
+          if ! [[ "$REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]] \
+            || [[ "$REF" == refs/* ]] \
+            || [[ "$REF" == *..* ]] \
+            || [[ "$REF" == *//* ]] \
+            || [[ "$REF" == */ ]] \
+            || [[ "$REF" == *.lock ]]; then
+            echo "::error::Invalid source ref '$(shown "$REF")': expected a branch (main, develop), a tag or a commit SHA"
             exit 1
           fi
           {
             echo "plugin=${PLUGIN}"
             echo "version=${VERSION}"
+            echo "ref=${REF}"
             echo "artifact=plugin-${PLUGIN}-${VERSION}"
           } >> "$GITHUB_OUTPUT"
 
@@ -96,7 +123,7 @@ jobs:
         with:
           repository: dimitryKamga/simiz.io
           ssh-key: ${{ secrets.SIMIZ_SOURCE_DEPLOY_KEY }}
-          ref: ${{ inputs.ref }}
+          ref: ${{ steps.meta.outputs.ref }}
           path: source
           # The deploy key is removed once the checkout is done.
           persist-credentials: false
@@ -319,10 +346,18 @@ jobs:
           gh attestation verify ${ZIP} --repo ${GITHUB_REPOSITORY}
           \`\`\`
           EOF
+          # A pre-release version (1.0.0-rc.1) is published as a pre-release,
+          # so that it does not take the place of the Latest release.
+          options=(
+            --repo "$GITHUB_REPOSITORY"
+            --target "$GITHUB_SHA"
+            --title "${LABEL} v${VERSION}"
+            --notes-file "$NOTES"
+          )
+          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+- ]]; then
+            options+=(--prerelease)
+          fi
           gh release create "$TAG" \
             "release/${ZIP}" \
             "release/${ZIP}.sha256" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "${LABEL} v${VERSION}" \
-            --notes-file "$NOTES"
+            "${options[@]}"
