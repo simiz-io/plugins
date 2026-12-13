@@ -1,0 +1,328 @@
+# ==============================================================================
+# Release — build, attest and publish a Simiz plugin zip from the Simiz source
+# ==============================================================================
+# Manual only. `build` checks out the private Simiz source with a read-only
+# deploy key (secret SIMIZ_SOURCE_DEPLOY_KEY), runs the plugin generator and
+# checks the zip. `release` then attests the zip and publishes it here as a
+# GitHub Release, with its SHA-256 and the source commit it was built from.
+# Nothing is built or uploaded by hand: every zip in a Release came from this
+# workflow, and `gh attestation verify` says so to anyone.
+#
+# Dry run (the default): `build` only. Its artifact holds the zip, its
+# `.sha256` and `SOURCE_COMMIT`. No attestation, no release: an attestation is
+# a public entry in a transparency log, never written for an unpublished zip.
+#
+# Not reproducible byte for byte (file times, the build date in the
+# templates): the SHA-256 of a release is the one in its notes and its
+# `.sha256` file.
+#
+# Third-party actions are pinned to a commit.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: Plugin to build and release
+        required: true
+        type: choice
+        options:
+          - woocommerce
+          - prestashop
+      version:
+        description: >-
+          Version to release: semver without the leading v. It must be the
+          version the source stamps into the plugin.
+        required: true
+        type: string
+      ref:
+        description: Simiz source ref to build from (branch, tag or commit SHA)
+        required: true
+        type: string
+        default: main
+      dry_run:
+        description: Build and check only — no attestation, no release
+        required: true
+        type: boolean
+        default: true
+
+# One run at a time per plugin: two releases of the same plugin must not race
+# on the same tag.
+concurrency:
+  group: release-${{ inputs.plugin }}
+  cancel-in-progress: false
+
+# Each job declares exactly what it uses.
+permissions: {}
+
+jobs:
+  build:
+    name: Build and check ${{ inputs.plugin }} ${{ inputs.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      PLUGIN: ${{ inputs.plugin }}
+      VERSION: ${{ inputs.version }}
+    outputs:
+      plugin: ${{ steps.meta.outputs.plugin }}
+      version: ${{ steps.meta.outputs.version }}
+      artifact: ${{ steps.meta.outputs.artifact }}
+      sha256: ${{ steps.checksum.outputs.sha256 }}
+      source_commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - name: Check the release name
+        id: meta
+        run: |
+          set -euo pipefail
+          if ! [[ "$PLUGIN" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+            echo "::error::Invalid plugin id: ${PLUGIN}"
+            exit 1
+          fi
+          # The version names a file, a tag and release notes: semver only.
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+            echo "::error::Invalid version '${VERSION}': expected semver without v, for example 1.2.3 or 1.2.3-rc.1"
+            exit 1
+          fi
+          {
+            echo "plugin=${PLUGIN}"
+            echo "version=${VERSION}"
+            echo "artifact=plugin-${PLUGIN}-${VERSION}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out the Simiz source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: dimitryKamga/simiz.io
+          ssh-key: ${{ secrets.SIMIZ_SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.ref }}
+          path: source
+          # The deploy key is removed once the checkout is done.
+          persist-credentials: false
+
+      - name: Record the source commit
+        id: source
+        run: |
+          set -euo pipefail
+          COMMIT="$(git -C source rev-parse HEAD)"
+          if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve the source commit (got '${COMMIT}')"
+            exit 1
+          fi
+          echo "commit=${COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "Source commit: ${COMMIT}"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.5
+
+      - name: Install the generator's dependencies
+        # Only what packages/plugin-core needs, pinned by the source lockfile,
+        # no lifecycle script. A root install would pull the whole monorepo,
+        # private registry packages included, and this repository holds no
+        # credential for them.
+        working-directory: source
+        run: bun install --frozen-lockfile --ignore-scripts --filter @simiz/plugin-core
+
+      - name: Generate the plugin and stage the release archive
+        id: generate
+        working-directory: source/packages/plugin-core
+        run: |
+          set -euo pipefail
+          # Only what this run generates may be released.
+          rm -rf dist output
+          # The generator exits 0 and writes nothing for a platform that is not
+          # `active` in definitions/platforms.yaml.
+          bunx tsx scripts/generate.ts --platform="$PLUGIN"
+          shopt -s nullglob
+          found=(dist/simiz-"$PLUGIN"-*.zip)
+          if [ "${#found[@]}" -ne 1 ]; then
+            echo "::error::Expected one archive simiz-${PLUGIN}-<version>.zip in packages/plugin-core/dist, found ${#found[@]}. Is ${PLUGIN} active in definitions/platforms.yaml at the source ref?"
+            exit 1
+          fi
+          STAMPED="$(basename "${found[0]}" .zip)"
+          STAMPED="${STAMPED#simiz-"$PLUGIN"-}"
+          # The release carries the version the source stamps into the plugin
+          # (WordPress header, readme.txt, composer.json). A zip named 1.0.1
+          # that says 1.0.0 inside is refused: bump the version in the source.
+          if [ "$STAMPED" != "$VERSION" ]; then
+            echo "::error::The source stamps ${PLUGIN} ${STAMPED}, the release asks for ${VERSION}. Bump the version in the source first."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/release"
+          mv "${found[0]}" "$RUNNER_TEMP/release/${PLUGIN}-${VERSION}.zip"
+          echo "Release asset ${PLUGIN}-${VERSION}.zip, built from $(basename "${found[0]}")"
+
+      - name: Inspect the archive
+        run: |
+          set -euo pipefail
+          ZIP="$RUNNER_TEMP/release/${PLUGIN}-${VERSION}.zip"
+          unzip -l "$ZIP"
+          # Every entry sits under one top-level folder, `simiz-<plugin>`: files
+          # at the root of the zip do not install, and nothing may point above
+          # it.
+          zipinfo -1 "$ZIP" > "$RUNNER_TEMP/zip-entries.txt"
+          OUTSIDE="$(grep -Ev "^simiz-${PLUGIN}/" "$RUNNER_TEMP/zip-entries.txt" || true)"
+          UP="$(grep -E '(^|/)\.\.?(/|$)' "$RUNNER_TEMP/zip-entries.txt" || true)"
+          if [ -n "${OUTSIDE}${UP}" ]; then
+            echo "::error::The archive must hold one top-level folder simiz-${PLUGIN} and no '.' or '..' path segment. Offending entries:"
+            printf '%s\n' "$OUTSIDE" "$UP" | sed '/^$/d'
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/verify"
+          mkdir -p "$RUNNER_TEMP/verify"
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/verify"
+          echo "Files in the archive: $(find "$RUNNER_TEMP/verify" -type f | wc -l)"
+
+      - name: Lint the PHP files (php:8.2-cli, no network)
+        run: |
+          set -euo pipefail
+          docker run --rm --cpus=2 --memory=2g --network none \
+            -v "$RUNNER_TEMP/verify:/plugin:ro" \
+            php:8.2-cli \
+            sh -eu -c '
+              find /plugin -type f -name "*.php" | sort > /tmp/php-files
+              if ! test -s /tmp/php-files; then
+                echo "::error::No PHP file in the archive" >&2
+                exit 1
+              fi
+              php -v | head -n 1
+              while IFS= read -r file; do
+                php -l "$file"
+              done < /tmp/php-files
+              echo "Linted $(wc -l < /tmp/php-files) PHP files."
+            '
+
+      - name: Compute the SHA-256 and record the source commit
+        id: checksum
+        env:
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          sha256sum "${PLUGIN}-${VERSION}.zip" > "${PLUGIN}-${VERSION}.zip.sha256"
+          sha256sum -c "${PLUGIN}-${VERSION}.zip.sha256"
+          SHA256="$(cut -d ' ' -f 1 "${PLUGIN}-${VERSION}.zip.sha256")"
+          printf '%s\n' "$SOURCE_COMMIT" > SOURCE_COMMIT
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### ${PLUGIN} ${VERSION}"
+            echo ""
+            echo "| File | Bytes | SHA-256 |"
+            echo "| --- | ---: | --- |"
+            echo "| \`${PLUGIN}-${VERSION}.zip\` | $(wc -c < "${PLUGIN}-${VERSION}.zip" | tr -d ' ') | \`${SHA256}\` |"
+            echo ""
+            echo "Source commit: \`${SOURCE_COMMIT}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the build artifact
+        # Dry run or not, the zip, its sum and the source commit stay
+        # downloadable for a week.
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.meta.outputs.artifact }}
+          path: |
+            ${{ runner.temp }}/release/${{ env.PLUGIN }}-${{ env.VERSION }}.zip
+            ${{ runner.temp }}/release/${{ env.PLUGIN }}-${{ env.VERSION }}.zip.sha256
+            ${{ runner.temp }}/release/SOURCE_COMMIT
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Attest and release ${{ inputs.plugin }} ${{ inputs.version }}
+    needs: build
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      PLUGIN: ${{ needs.build.outputs.plugin }}
+      VERSION: ${{ needs.build.outputs.version }}
+      SHA256: ${{ needs.build.outputs.sha256 }}
+      SOURCE_COMMIT: ${{ needs.build.outputs.source_commit }}
+      ZIP: ${{ needs.build.outputs.plugin }}-${{ needs.build.outputs.version }}.zip
+      TAG: ${{ needs.build.outputs.plugin }}-${{ needs.build.outputs.version }}
+    steps:
+      - name: Download the build artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: release
+
+      - name: Verify the download
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum -c "${ZIP}.sha256"
+          if [ "$(cut -d ' ' -f 1 "${ZIP}.sha256")" != "$SHA256" ]; then
+            echo "::error::The archive is not the one build hashed (expected ${SHA256})."
+            exit 1
+          fi
+          if [ "$(cat SOURCE_COMMIT)" != "$SOURCE_COMMIT" ]; then
+            echo "::error::SOURCE_COMMIT does not match the one build recorded (expected ${SOURCE_COMMIT})."
+            exit 1
+          fi
+
+      # Before the attestation, not after: a refused release must not leave a
+      # public attestation for a zip that is never published.
+      - name: Refuse an already published version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A version is published once: the zip is not reproducible, a second
+          # release under the same tag would break the sum already published.
+          # A release cannot exist without its tag, so the tag is what is
+          # checked — and any answer but a clear "not found" refuses as well.
+          ERR="$RUNNER_TEMP/tag-check.err"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq .ref >/dev/null 2> "$ERR"; then
+            echo "::error::Tag ${TAG} already exists: this version is published. Bump the plugin version in the source."
+            exit 1
+          fi
+          if ! grep -q 'HTTP 404' "$ERR"; then
+            echo "::error::Could not tell whether tag ${TAG} exists, refusing to release: $(cat "$ERR")"
+            exit 1
+          fi
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: release/${{ env.ZIP }}
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          case "$PLUGIN" in
+            woocommerce) LABEL="WooCommerce" ;;
+            prestashop) LABEL="PrestaShop" ;;
+            *) LABEL="$PLUGIN" ;;
+          esac
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          cat > "$NOTES" <<EOF
+          Simiz plugin for ${LABEL} ${VERSION}, built by CI from the Simiz source.
+
+          - **SHA-256** of \`${ZIP}\`: \`${SHA256}\`
+          - **Source commit**: \`${SOURCE_COMMIT}\`
+          - **Build run**: ${RUN_URL}
+
+          Verify the zip before you install it, in the folder that holds the downloaded files:
+
+          \`\`\`sh
+          sha256sum -c ${ZIP}.sha256
+          gh attestation verify ${ZIP} --repo ${GITHUB_REPOSITORY}
+          \`\`\`
+          EOF
+          gh release create "$TAG" \
+            "release/${ZIP}" \
+            "release/${ZIP}.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "${LABEL} v${VERSION}" \
+            --notes-file "$NOTES"
